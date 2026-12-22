@@ -1,3 +1,5 @@
+![Inkling 2 Mini: a pixel-art rabbit riding a GPU through neon rings](assets/inkling-2-mini.png)
+
 # Inkling 2 Mini on a single RTX 5090
 
 Serve [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
