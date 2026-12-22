@@ -1,32 +1,43 @@
 # Inkling 2 Mini on a single RTX 5090
 
 Serve [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
-on one 32 GB RTX 5090 with the full 262,144-token context, DSpark speculative
+on one 32 GB RTX 5090 with a 262,144-token serving cap, DSpark speculative
 decoding, tools, reasoning and image input.
 
 The checkpoint runs as published: mixed NVFP4/MXFP8 weights, nothing requantized.
-It uses vLLM's official Inkling Docker image with one small patch, because that
-image ships without RTX 5090 (SM120) kernels for an op that DSpark needs.
+The serving cap includes the prompt and generated tokens. It is not the
+checkpoint's 1,048,576-token limit. Four requests share one pool; each does
+not get its own 262K allocation.
 
-| | |
-| --- | --- |
-| Context | 262,144 tokens per request, 311,557 shared KV tokens |
-| Decode | 199 tok/s prose and 291 tok/s code, single stream with DSpark-7 |
-| Prefill | 17,000 tok/s at 4–8K tokens, 14,500 at 32K, 8,400 at 128K |
-| Concurrency | 4 scheduler slots sharing one KV pool; up to 556 (prose) and 778 (code) tok/s aggregate |
-| Features | Reasoning, `reasoning_effort`, tool calls, JSON schema, images, prefix caching, per-request metrics |
+The December default uses unmodified vLLM pinned by digest, DSpark-7, FP8
+target KV, BF16 draft KV and 1,024-token prefill chunks. The test machine
+reported 391,393 shared KV tokens. The [December validation](validation/2026-12-22/README.md)
+separates startup capacity, retrieval, latency and speed. The original patched
+build remains available as `INKLING_RUNTIME=november`.
+
+**For agents with long tool histories:** keep the 1,024-token prefill budget.
+At 2,048, DSpark got a 7,879-token tool call right cold but failed all five
+cached replays. The 1,024 setting passed the same case with DSpark enabled.
+At 2,048, disabling speculation (`DSPARK_TOKENS=0`) also passed all five.
+See the [replay results](validation/2026-12-22/README.md#long-history-tool-replay).
 
 ## Requirements
 
 - One NVIDIA GPU with at least 32 GB of VRAM and nothing else running on it.
-  Tested on an RTX 5090 (SM120) with driver 595.99.02.
+  Tested on an RTX 5090 (SM120) with driver 595.112.07 in December.
 - Docker with the NVIDIA Container Toolkit (`docker run --gpus` must work).
+- Linux, Bash, curl and `nvidia-smi`. Background start/stop also require
+  Python 3.9+ with Linux pidfd support and access to the client's `/proc` entry.
 - About 20 GB for weights and 36 GB for the image. Install needs internet access.
 
 ## Quick start
 
+For llama-swap, run `./install.sh`, merge the [gateway entry](examples/llama-swap.yaml)
+and send requests to the gateway (here `http://127.0.0.1:8000/v1`). Don't start
+a separate copy on the same GPU. For a standalone host instead:
+
 ```bash
-./install.sh          # pull the pinned image, download + verify weights, build the patched image
+./install.sh          # pull the pinned runtime and verify the snapshot
 ./start.sh            # serve on 127.0.0.1:8031 in the background
 curl http://127.0.0.1:8031/v1/chat/completions -H 'Content-Type: application/json' -d '{
   "model": "inkling-2-mini",
@@ -43,8 +54,10 @@ unless `MODEL_DIR` is set; set `HF_TOKEN` if your Hugging Face access needs it.
 
 `install.sh` runs the download inside the pinned image, checks every file size,
 the SHA256 of every LFS file and the config revision, and records
-`.installed-revision`. `serve.sh` refuses to start without that marker or with
-an image that was not built from the pinned base.
+`.installed-revision`. It removes the previous marker before repairing files.
+Stop the server before reinstalling. `serve.sh` checks the marker, config,
+index, target and draft sizes and the runtime pin. These fast checks do not
+replace install-time hashing: rerun `install.sh` if you suspect corruption.
 
 ## API notes
 
@@ -59,15 +72,29 @@ an image that was not built from the pinned base.
 - **Images.** `image_url` content parts (validated with base64 data URLs). The
   model does not take video or audio.
 - **Sampling.** The checkpoint default is temperature 1.0.
-- **Metrics.** Every response includes a `metrics` object (TTFT, mean ITL,
-  tokens/s, DSpark acceptance) and `usage.prompt_tokens_details.cached_tokens`.
+- **Metrics.** Responses include a `metrics` object (TTFT, mean ITL,
+  tokens/s, DSpark acceptance when enabled) and `usage.prompt_tokens_details.cached_tokens`.
   Streaming clients get them in the final chunk with
   `stream_options: {"include_usage": true}`.
 
-## Benchmarks
+## December comparison
+
+Using the original 1,024 prefill budget, the new image passed all 13 standard
+gateway checks and the separate cached tool replay. Median time to a complete
+answer dropped from 11.91 to 9.76 s for a B-tree essay and 5.87 to 5.01 s for
+Python LRU code. The answers also got shorter; this is not a fixed-work speedup.
+
+At that same budget, vLLM reported 391,393 shared KV tokens
+instead of November's 312,838. An uncached 251,720-token lookup took 47.08 s
+versus 46.89 s on November. Increasing the budget to 2,048 brought that
+lookup down to 37.25 s but failed the tool replay check. See the
+[test settings and limitations](validation/2026-12-22/README.md) before
+comparing to the older measurements below.
+
+## Historical benchmarks (November build)
 
 Measured with [sparkDash](https://github.com/MiaAI-Lab/sparkDash) on November 21,
-2026, directly against the server port with the repository defaults (DSpark-7,
+2026, directly against the server port with the November defaults (DSpark-7,
 FP8 KV, four scheduler slots). Screenshots are in
 [validation/2026-11-21/sparkdash](validation/2026-11-21/sparkdash).
 
@@ -114,13 +141,15 @@ Environment variables read by `serve.sh` and `start.sh`:
 | `GPU_UUID` / `GPU` | `0` | One GPU, by UUID or index |
 | `MAX_MODEL_LEN` | `262144` | Context per request |
 | `MAX_NUM_SEQS` | `4` | Scheduler slots |
-| `MAX_NUM_BATCHED_TOKENS` | `1024` | Prefill chunk; 2048 does not fit 262K with DSpark |
-| `KV_CACHE_DTYPE` | `fp8` | `auto` (BF16) fits about 99K with DSpark |
-| `DSPARK_TOKENS` | `7` | Draft tokens; `0` disables DSpark |
+| `MAX_NUM_BATCHED_TOKENS` | `1024` | Prefill budget; larger chunks leave less shared KV and can affect tool replay |
+| `KV_CACHE_DTYPE` | `fp8` | Target cache; use a shorter context for `auto` (BF16) |
+| `DSPARK_TOKENS` | `7` | Only `7` (bundled draft) or `0` (disabled) |
 | `GPU_UTIL` | unset | Passed as `--gpu-memory-utilization` when set |
 | `MIN_FREE_MIB` | `30000` | Free VRAM required before starting |
 | `SERVED_MODEL_ID` | `inkling-2-mini` | Model name in the API |
-| `MODEL_DIR`, `IMAGE`, `CACHE_VOLUME` | see `config.sh` | Weights path, local image tag, JIT cache volume |
+| `INKLING_RUNTIME` | `native` | Unpatched December vLLM; `november` for the older patched image |
+| `MODEL_DIR`, `CACHE_VOLUME` | see `config.sh` | Weights path and runtime-specific JIT cache volume |
+| `IMAGE` | see `config.sh` | Local build tag for `november` only; leave unset for `native` |
 
 Change memory settings only with fresh long-context checks (see below).
 
@@ -134,7 +163,22 @@ on localhost, so the entry sets `proxy` explicitly. llama-swap's Activity view
 then shows prefill and decode rates, cached tokens and DSpark draft acceptance
 for each request.
 
+To run without speculation, add `DSPARK_TOKENS=0` after `env` in the
+gateway's `cmd`, remove `+ DSpark-7` from its display name, then reload
+the configuration and restart that model. Setting the variable on a client
+does not change an already running server.
+
 ## How it fits in 32 GB
+
+The December runtime (`fc6955592`) includes the SM120 cache operation. It
+does not use a custom build. In single-GPU launches with DSpark-7, FP8 target
+KV and four slots, vLLM reported 391,393 / 363,350 / 304,767 shared tokens at
+1,024 / 2,048 / 4,096 prefill tokens respectively. These are startup estimates,
+not guarantees of how many requests can run together. New request shapes can
+trigger JIT compilation even after `/health` is ready. Keep the Docker cache
+volume across restarts and do not share it between the two runtime pins.
+
+### November memory budget (historical)
 
 Weights, the DSpark drafter and the vision tower take 19.1 GiB. vLLM's
 extensible KV cache then reserves the measured transient activation peak
@@ -156,7 +200,7 @@ Differences from the vLLM recipe command:
 - no `--privileged`; the port is published on localhost only by default
 - the SM120 patch below
 
-## The SM120 patch
+## The SM120 patch (November only)
 
 `vllm/vllm-openai:inkling-2-mini` compiles vLLM's CUDA ops for SM80, SM89,
 SM90 and SM100 only. The Inkling target model avoids them on SM120 (it uses
@@ -168,40 +212,63 @@ through `reshape_and_cache_flash`, which then fails with
 backend use its own Triton `reshape_and_cache_flash` on SM120. It touches one
 import in `fa_utils.py`, and the build fails if that code has changed. The
 patched image is tagged `inkling-2-mini-rtx5090:c2dc759f` and labelled with
-the base digest.
+the base digest. To select the fallback, set `INKLING_RUNTIME=november` for
+both `install.sh` and the launch command. Use `MAX_NUM_BATCHED_TOKENS=1024`
+and leave `IMAGE` and `CACHE_VOLUME` unset to select the original defaults.
 
 ## Validation
 
-`scripts/smoke.py` checks generation, reasoning effort, tools (also streamed),
-JSON schema, vision, 250K-token retrieval, four parallel 32K requests, a
-long+short+image overlap with VRAM sampling, and decode speed:
+`scripts/smoke.py` checks generation, reasoning effort, one-token cutoffs,
+tools (including streamed nested arguments), JSON schema, vision, 250K-token
+retrieval, cached history edits, four parallel 32K requests, a long+short+image
+overlap with VRAM sampling, and decode speed. Use the actual API URL:
 
 ```bash
-python3 scripts/smoke.py --base-url http://127.0.0.1:8031/v1 --gpu 0 --output report.json
+python3 -m unittest discover -s tests
+python3 scripts/smoke.py --base-url http://127.0.0.1:8000/v1 --gpu "$GPU_UUID" --output "$HOME/inkling-report.json"
 ```
 
-It uses only the standard library, sends synthetic prompts and never executes
-model-generated tool calls. The November 21, 2026 run passed every check; see
-[validation/2026-11-21](validation/2026-11-21/README.md). These are smoke checks,
+Set `GPU_UUID` from `nvidia-smi -L` first. The harness uses only the standard
+library, requires assertions, sends synthetic prompts and never executes
+model-generated tool calls. It reports first SSE event, first generated output
+and first visible text separately. A length-limited speed sample is **not** a
+completed task. The [November report](validation/2026-11-21/README.md) used the
+older checks. These are smoke checks,
 not proof of BF16 equivalence, FP8 KV accuracy, full-context quality or
 long-agent reliability.
+
+Run the separate, stricter tool replay check against both configurations:
+
+```bash
+python3 scripts/smoke.py --base-url http://127.0.0.1:8000/v1 --checks tool_replay
+```
+
+It uses a fresh cache salt, then repeats the same auto call after required
+and named calls. A missing call, invalid payload, cutoff or cache hit covering
+less than 90% of the replay prompt exits nonzero. A short common prefix alone
+does not exercise the long history. This check is separate from the 13
+standard checks.
 
 ## Files
 
 | Path | Purpose |
 | --- | --- |
 | `config.sh` | Pinned model revision, base image digest, local image tag |
-| `install.sh` | Pull, download and verify, build |
+| `install.sh` | Pull, download and verify; build only for the November fallback |
 | `serve.sh` | Foreground server (exec `docker run`) |
-| `start.sh`, `stop.sh` | Background server with `server-${PORT}.pid` and `.log` |
+| `start.sh`, `stop.sh`, `lifecycle.py` | Background server with per-port locking, identity record and log |
 | `image/` | Dockerfile and the SM120 patch |
 | `scripts/fetch_model.py` | Verified snapshot download, run inside the image |
 | `scripts/smoke.py` | Functional and speed checks |
 | `examples/llama-swap.yaml` | Gateway entry |
 
-`stop.sh` stops the container named after the recorded PID, then the client,
-and removes the PID file only if a replacement server has not rewritten it.
-A container left behind by a killed client is removed on the next start.
+Stop old background servers **before** upgrading. A legacy PID alone cannot
+prove ownership. The new launcher checks a per-launch identifier on the
+client and the Docker container. It pins the client with a pidfd and uses
+the verified container ID for cleanup even if the client has already exited.
+If Docker cannot confirm cleanup, resolve the error and retry `./stop.sh`.
+`server-${PORT}.pid` is now an identity record, not a bare PID. Leave the
+per-port lock file in place. A matching orphan is cleaned on the next start.
 
 ## License
 
