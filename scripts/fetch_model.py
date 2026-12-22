@@ -19,6 +19,9 @@ def sha256(path):
 
 def main(repo, revision, directory):
     target = Path(directory)
+    marker = target / ".installed-revision"
+    # An interrupted in-place repair must not leave the old success marker.
+    marker.unlink(missing_ok=True)
     print(f"Downloading {repo}@{revision} (about 20 GB)", flush=True)
     snapshot_download(repo, revision=revision, local_dir=target, max_workers=4)
     info = HfApi().model_info(repo, revision=revision, files_metadata=True)
@@ -33,7 +36,7 @@ def main(repo, revision, directory):
     metadata = target / ".cache/huggingface/download/config.json.metadata"
     if metadata.read_text().splitlines()[0] != revision:
         raise SystemExit("Downloaded config revision does not match the pin")
-    (target / ".installed-revision").write_text(revision + "\n")
+    marker.write_text(revision + "\n")
     print(f"Checked {len(info.siblings)} files.")
 
 

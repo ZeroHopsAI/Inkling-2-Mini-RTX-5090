@@ -1,16 +1,28 @@
-# Merge into your llama-swap config.yaml and replace /path/to with this checkout.
+# Replace /path/to and GPU-UUID-HERE (see nvidia-smi -L). When merging,
+# append the ID to your existing exclusive group instead of replacing its members.
 # Docker's --rm removes the container after cmdStop; serve.sh also removes
 # containers left behind by a killed client on the next start.
 healthCheckTimeout: 900
 models:
   inkling-2-mini:
-    name: Inkling 2 Mini NVFP4 + DSpark-7
-    cmd: env PORT=${PORT} /path/to/Inkling-2-Mini-RTX-5090/serve.sh
+    name: Inkling 2 Mini NVFP4/MXFP8 + DSpark-7
+    cmd: env GPU_UUID=GPU-UUID-HERE PORT=${PORT} /path/to/Inkling-2-Mini-RTX-5090/serve.sh
     cmdStop: docker stop -t 30 inkling-2-mini-${PORT}-${PID}
     proxy: http://127.0.0.1:${PORT}
     checkEndpoint: /health
+    unloadTimeout: 45
+    useModelName: inkling-2-mini
     capabilities:
       in: [text, image]
       out: [text]
       tools: true
       context: 262144
+routing:
+  router:
+    use: group
+    settings:
+      groups:
+        exclusive-gpu-pool:
+          swap: true
+          exclusive: true
+          members: [inkling-2-mini]
