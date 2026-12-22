@@ -19,7 +19,7 @@ DSPARK_TOKENS="${DSPARK_TOKENS:-7}"
    "$(stat -Lc %s "$MODEL_DIR/model-00001-of-00001.safetensors" 2>/dev/null)" == 19526019168 && \
    "$(stat -Lc %s "$MODEL_DIR/mtp.safetensors" 2>/dev/null)" == 635801416 ]] \
   || die "Incomplete checkpoint; run $SCRIPT_DIR/install.sh"
-if [[ "$INKLING_RUNTIME" == native ]]; then
+if [[ "$INKLING_RUNTIME" == v2 ]]; then
   docker image inspect "$IMAGE" >/dev/null 2>&1 \
     || die "Native image must match $BASE_IMAGE; run $SCRIPT_DIR/install.sh"
 else

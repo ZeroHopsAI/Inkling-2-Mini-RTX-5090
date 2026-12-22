@@ -11,11 +11,11 @@ The serving cap includes the prompt and generated tokens. It is not the
 checkpoint's 1,048,576-token limit. Four requests share one pool; each does
 not get its own 262K allocation.
 
-The December default uses unmodified vLLM pinned by digest, DSpark-7, FP8
+The default runtime, v2, uses unmodified vLLM pinned by digest, DSpark-7, FP8
 target KV, BF16 draft KV and 1,024-token prefill chunks. The test machine
-reported 391,393 shared KV tokens. The [December validation](validation/2026-12-22/README.md)
-separates startup capacity, retrieval, latency and speed. The original patched
-build remains available as `INKLING_RUNTIME=november`.
+reported 391,393 shared KV tokens. The [v2 validation](validation/2026-12-22/README.md)
+separates startup capacity, retrieval, latency and speed. The original
+SM120-patched build remains available as `INKLING_RUNTIME=v1`.
 
 **For agents with long tool histories:** keep the 1,024-token prefill budget.
 At 2,048, DSpark got a 7,879-token tool call right cold but failed all five
@@ -26,7 +26,7 @@ See the [replay results](validation/2026-12-22/README.md#long-history-tool-repla
 ## Requirements
 
 - One NVIDIA GPU with at least 32 GB of VRAM and nothing else running on it.
-  Tested on an RTX 5090 (SM120) with driver 595.112.07 in December.
+  v2 was tested on an RTX 5090 (SM120) with driver 595.112.07.
 - Docker with the NVIDIA Container Toolkit (`docker run --gpus` must work).
 - Linux, Bash, curl and `nvidia-smi`. Background start/stop also require
   Python 3.9+ with Linux pidfd support and access to the client's `/proc` entry.
@@ -34,13 +34,13 @@ See the [replay results](validation/2026-12-22/README.md#long-history-tool-repla
 
 ## Quick start
 
-For llama-swap, run `./install.sh`, merge the [gateway entry](examples/llama-swap.yaml)
+For llama-swap, run `INKLING_RUNTIME=v2 ./install.sh`, merge the [gateway entry](examples/llama-swap.yaml)
 and send requests to the gateway (here `http://127.0.0.1:8000/v1`). Don't start
 a separate copy on the same GPU. For a standalone host instead:
 
 ```bash
-./install.sh          # pull the pinned runtime and verify the snapshot
-./start.sh            # serve on 127.0.0.1:8031 in the background
+INKLING_RUNTIME=v2 ./install.sh  # pull the pinned runtime and verify the snapshot
+INKLING_RUNTIME=v2 ./start.sh    # serve on 127.0.0.1:8031 in the background
 curl http://127.0.0.1:8031/v1/chat/completions -H 'Content-Type: application/json' -d '{
   "model": "inkling-2-mini",
   "messages": [{"role": "user", "content": "Explain B-trees in two sentences."}],
@@ -79,24 +79,49 @@ replace install-time hashing: rerun `install.sh` if you suspect corruption.
   Streaming clients get them in the final chunk with
   `stream_options: {"include_usage": true}`.
 
-## December comparison
+## v2 compared with v1
 
-Using the original 1,024 prefill budget, the new image passed all 13 standard
-gateway checks and the separate cached tool replay. Median time to a complete
-answer dropped from 11.91 to 9.76 s for a B-tree essay and 5.87 to 5.01 s for
-Python LRU code. The answers also got shorter; this is not a fixed-work speedup.
+The release benchmark used one RTX 5090, one active request at a time, and
+the model defaults (temperature 1.0, high reasoning effort). Each category had
+five distinct tasks with one paired seed per task. All 15 responses per build
+stopped naturally within the 50,000-token completion ceiling.
 
-At that same budget, vLLM reported 391,393 shared KV tokens
-instead of November's 312,838. An uncached 251,720-token lookup took 47.08 s
-versus 46.89 s on November. Increasing the budget to 2,048 brought that
-lookup down to 37.25 s but failed the tool replay check. See the
-[test settings and limitations](validation/2026-12-22/README.md) before
-comparing to the older measurements below.
+Medians across tasks. Decode counts all generated tokens, including reasoning.
+First visible time is measured from the client request to the start of the answer.
 
-## Historical benchmarks (November build)
+| Workload | v1 decode (tok/s) | v2 decode (tok/s) | v1 first visible (s) | v2 first visible (s) | v1 total (s) | v2 total (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Prose | 222.1 | 293.8 | 5.82 | 7.38 | 9.74 | 8.80 |
+| Structured | 600.9 | 595.9 | 1.81 | 1.57 | 3.28 | 2.90 |
+| Code | 402.1 | 438.7 | 6.20 | 3.81 | 7.86 | 5.29 |
 
-Measured with [sparkDash](https://github.com/MiaAI-Lab/sparkDash) on November 21,
-2026, directly against the server port with the November defaults (DSpark-7,
+Prose started showing text later on v2 despite a lower median total time.
+The v2 creative-writing task took 40.97 s to show its first visible text.
+Structured decode was slightly lower on v2.
+
+Effective uncached prefill is prompt tokens divided by client time to the
+first generated output (including reasoning output). All eight retrieval probes
+returned the expected answer and reported zero cached prompt tokens.
+
+| Prompt size | Repeats per build | v1 prompt tok/s | v2 prompt tok/s |
+| --- | ---: | ---: | ---: |
+| 4K | 3 | 14,193 | 13,978 |
+| 31K | 3 | 13,319 | 13,411 |
+| 128K | 1 | 8,198 | 8,185 |
+| 252K | 1 | 5,400 | 5,366 |
+
+The 4K and 31K rows are medians; the longer rows are single measurements.
+
+**Separate diagnostics:** At the 1,024-token prefill budget, vLLM reported
+312,838 shared KV tokens at startup on v1 and 391,393 on v2. This is the shared
+pool, not a per-request context limit. v2 passed all 13 standard gateway checks
+and the separate cached tool replay. See the
+[earlier validation settings and limitations](validation/2026-12-22/README.md).
+
+## Historical benchmarks (v1)
+
+Measured with [sparkDash](https://github.com/MiaAI-Lab/sparkDash) on 2026-11-21,
+directly against the server port with the v1 defaults (DSpark-7,
 FP8 KV, four scheduler slots). Screenshots are in
 [validation/2026-11-21/sparkdash](validation/2026-11-21/sparkdash).
 
@@ -149,9 +174,9 @@ Environment variables read by `serve.sh` and `start.sh`:
 | `GPU_UTIL` | unset | Passed as `--gpu-memory-utilization` when set |
 | `MIN_FREE_MIB` | `30000` | Free VRAM required before starting |
 | `SERVED_MODEL_ID` | `inkling-2-mini` | Model name in the API |
-| `INKLING_RUNTIME` | `native` | Unpatched December vLLM; `november` for the older patched image |
+| `INKLING_RUNTIME` | `v2` | Unmodified native vLLM; `v1` for the original SM120-patched image. Set the same value at install and launch. |
 | `MODEL_DIR`, `CACHE_VOLUME` | see `config.sh` | Weights path and runtime-specific JIT cache volume |
-| `IMAGE` | see `config.sh` | Local build tag for `november` only; leave unset for `native` |
+| `IMAGE` | see `config.sh` | Local build tag for `v1` only; leave unset for `v2` |
 
 Change memory settings only with fresh long-context checks (see below).
 
@@ -172,7 +197,7 @@ does not change an already running server.
 
 ## How it fits in 32 GB
 
-The December runtime (`fc6955592`) includes the SM120 cache operation. It
+The v2 runtime (`fc6955592`) includes the SM120 cache operation. It
 does not use a custom build. In single-GPU launches with DSpark-7, FP8 target
 KV and four slots, vLLM reported 391,393 / 363,350 / 304,767 shared tokens at
 1,024 / 2,048 / 4,096 prefill tokens respectively. These are startup estimates,
@@ -180,7 +205,7 @@ not guarantees of how many requests can run together. New request shapes can
 trigger JIT compilation even after `/health` is ready. Keep the Docker cache
 volume across restarts and do not share it between the two runtime pins.
 
-### November memory budget (historical)
+### v1 memory budget (historical)
 
 Weights, the DSpark drafter and the vision tower take 19.1 GiB. vLLM's
 extensible KV cache then reserves the measured transient activation peak
@@ -202,7 +227,7 @@ Differences from the vLLM recipe command:
 - no `--privileged`; the port is published on localhost only by default
 - the SM120 patch below
 
-## The SM120 patch (November only)
+## The SM120 patch (v1 only)
 
 `vllm/vllm-openai:inkling-2-mini` compiles vLLM's CUDA ops for SM80, SM89,
 SM90 and SM100 only. The Inkling target model avoids them on SM120 (it uses
@@ -214,9 +239,11 @@ through `reshape_and_cache_flash`, which then fails with
 backend use its own Triton `reshape_and_cache_flash` on SM120. It touches one
 import in `fa_utils.py`, and the build fails if that code has changed. The
 patched image is tagged `inkling-2-mini-rtx5090:c2dc759f` and labelled with
-the base digest. To select the fallback, set `INKLING_RUNTIME=november` for
-both `install.sh` and the launch command. Use `MAX_NUM_BATCHED_TOKENS=1024`
-and leave `IMAGE` and `CACHE_VOLUME` unset to select the original defaults.
+the base digest. To use v1, run `INKLING_RUNTIME=v1 ./install.sh` and
+launch with `INKLING_RUNTIME=v1 ./start.sh` or `INKLING_RUNTIME=v1 ./serve.sh`.
+For llama-swap, add `INKLING_RUNTIME=v1` after `env` in the gateway's `cmd`.
+Use `MAX_NUM_BATCHED_TOKENS=1024` and leave `IMAGE` and `CACHE_VOLUME` unset
+to select the original defaults.
 
 ## Validation
 
@@ -234,7 +261,7 @@ Set `GPU_UUID` from `nvidia-smi -L` first. The harness uses only the standard
 library, requires assertions, sends synthetic prompts and never executes
 model-generated tool calls. It reports first SSE event, first generated output
 and first visible text separately. A length-limited speed sample is **not** a
-completed task. The [November report](validation/2026-11-21/README.md) used the
+completed task. The [v1 report](validation/2026-11-21/README.md) used the
 older checks. These are smoke checks,
 not proof of BF16 equivalence, FP8 KV accuracy, full-context quality or
 long-agent reliability.
@@ -256,7 +283,7 @@ standard checks.
 | Path | Purpose |
 | --- | --- |
 | `config.sh` | Pinned model revision, base image digest, local image tag |
-| `install.sh` | Pull, download and verify; build only for the November fallback |
+| `install.sh` | Pull, download and verify; build only for v1 |
 | `serve.sh` | Foreground server (exec `docker run`) |
 | `start.sh`, `stop.sh`, `lifecycle.py` | Background server with per-port locking, identity record and log |
 | `image/` | Dockerfile and the SM120 patch |

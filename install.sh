@@ -9,7 +9,7 @@ mkdir -p "$MODEL_DIR"
 docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp ${HF_TOKEN:+-e HF_TOKEN} \
   -v "$MODEL_DIR:/model" -v "$SCRIPT_DIR/scripts/fetch_model.py:/opt/fetch_model.py:ro" \
   --entrypoint python3 "$BASE_IMAGE" -I /opt/fetch_model.py "$MODEL_REPO" "$MODEL_REVISION" /model
-if [[ "$INKLING_RUNTIME" == november ]]; then
+if [[ "$INKLING_RUNTIME" == v1 ]]; then
   docker build --pull=false --build-arg BASE_IMAGE="$BASE_IMAGE" \
     --label "inkling.base-image=$BASE_IMAGE" -t "$IMAGE" "$SCRIPT_DIR/image"
 fi
