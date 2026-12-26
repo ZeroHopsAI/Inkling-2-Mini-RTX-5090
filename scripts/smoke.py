@@ -7,6 +7,7 @@ never executed, and only short answers are kept in the report.
 import argparse
 import base64
 import json
+import math
 import random
 import shutil
 import struct
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Union
 import urllib.error
 import urllib.request
 import uuid
@@ -55,6 +57,20 @@ NESTED_TOOL = {
 }
 
 
+def parse_json(data, label):
+    def unique_keys(pairs):
+        result = {}
+        for key, value in pairs:
+            assert key not in result, f"{label}: duplicate JSON key {key!r}"
+            result[key] = value
+        return result
+
+    try:
+        return json.loads(data, object_pairs_hook=unique_keys)
+    except (ValueError, TypeError) as error:
+        raise AssertionError(f"{label}: invalid JSON: {error}") from error
+
+
 class Client:
     def __init__(self, base_url, model, timeout):
         self.base_url = base_url.rstrip("/")
@@ -71,16 +87,16 @@ class Client:
         started = time.monotonic()
         try:
             with urllib.request.urlopen(self._request(body), timeout=self.timeout) as response:
-                data = json.load(response)
+                data = parse_json(response.read(), "chat response")
         except urllib.error.HTTPError as error:
             raise RuntimeError(f"HTTP {error.code}: {error.read().decode()[:500]}") from None
         data["_seconds"] = time.monotonic() - started
         return data
 
-    def stream(self, **body):
+    def stream(self, *, on_delta=None, **body):
         body.update(stream=True, stream_options={"include_usage": True})
         started = time.monotonic()
-        first_event = first = first_visible = finish_reason = None
+        first_event = first = last_generated = first_visible = finish_reason = None
         chunks, usage, metrics = [], None, None
         with urllib.request.urlopen(self._request(body), timeout=self.timeout) as response:
             for raw in response:
@@ -93,21 +109,35 @@ class Client:
                 received = time.monotonic()
                 if first_event is None:
                     first_event = received
-                data = json.loads(payload)
+                data = parse_json(payload, "stream event")
+                if data.get("error"):
+                    raise RuntimeError("server reported a streaming error")
                 usage = data.get("usage") or usage
                 metrics = data.get("metrics") or metrics
-                for choice in data.get("choices", []):
+                choices = data.get("choices", [])
+                assert isinstance(choices, list) and len(choices) <= 1, "expected at most one streamed choice"
+                for choice in choices:
+                    assert finish_reason is None, "received a choice after finish_reason"
+                    index = choice.get("index")
+                    assert type(index) is int and index == 0, f"unexpected streamed choice index: {index!r}"
                     delta = choice.get("delta", {})
-                    if first is None and any(delta.get(k) for k in ("content", "reasoning", "reasoning_content", "tool_calls")):
-                        first = received
+                    if any(delta.get(key) for key in ("content", "reasoning", "reasoning_content", "tool_calls")):
+                        if first is None:
+                            first = received
+                        last_generated = received
                     if first_visible is None and (delta.get("content") or "").strip():
                         first_visible = received
-                    finish_reason = choice.get("finish_reason") or finish_reason
+                    if on_delta is not None:
+                        on_delta(delta)
+                    finish_reason = choice.get("finish_reason")
+                    if delta.get("tool_calls"):
+                        choice["_received"] = received
                     chunks.append(choice)
             else:
                 raise RuntimeError("stream ended without [DONE]")
         return {"chunks": chunks, "usage": usage, "metrics": metrics, "started": started,
-                "first_event": first_event, "first": first, "first_visible": first_visible,
+                "first_event": first_event, "first": first, "last_generated": last_generated,
+                "first_visible": first_visible,
                 "finish_reason": finish_reason, "finished": time.monotonic()}
 
 
@@ -116,8 +146,12 @@ def require_finish(actual, expected):
     assert actual in allowed, f"expected finish_reason={expected!r}, got {actual!r}"
 
 
-def message(data, finish="stop"):
-    choice = data["choices"][0]
+def message(data, finish: Union[str, tuple[str, ...]] = "stop"):
+    choices = data["choices"]
+    assert len(choices) == 1, f"expected one choice, got {len(choices)}"
+    choice = choices[0]
+    index = choice.get("index", 0)
+    assert type(index) is int and index == 0, f"unexpected choice index: {index!r}"
     require_finish(choice.get("finish_reason"), finish)
     return choice["message"]
 
@@ -132,8 +166,25 @@ def visible_answer(msg, expected):
     return actual
 
 
-def cached_tokens(usage):
-    return (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+def token_count(usage, field, minimum, maximum=None):
+    value = (usage or {}).get(field)
+    assert type(value) is int and value >= minimum and (maximum is None or value <= maximum), (
+        f"invalid {field.replace('_', ' ')}: {value!r}")
+    return value
+
+
+def cached_tokens(usage, *, required=False):
+    details = usage.get("prompt_tokens_details") or {}
+    if not required and "cached_tokens" not in details:
+        return None
+    cached = details.get("cached_tokens")
+    prompt = token_count(usage, "prompt_tokens", 1)
+    assert type(cached) is int and 0 <= cached <= prompt, f"invalid cache hit (cached tokens): {cached!r}"
+    return cached
+
+
+def require_reuse(cached, prompt):
+    assert cached is not None and 10 * cached >= 9 * prompt, "expected a cache hit covering at least 90% of the prompt"
 
 
 def quadrant_png(size=256):
@@ -155,7 +206,7 @@ def haystack(words, seed, code):
     subjects = ["The archivist", "A courier", "The harbor master", "An engineer", "The botanist", "A pilot"]
     verbs = ["catalogued", "inspected", "repaired", "measured", "documented", "relocated"]
     objects = ["the north bridge", "a copper valve", "the signal tower", "a brass compass", "the river lock"]
-    sentences, count, needle_at = [], 0, int(words * 0.6)
+    sentences, count, needle_at = [], 0, max(1, int(words * 0.6))
     while count < words:
         sentence = (f"Record {len(sentences)}: {rng.choice(subjects)} {rng.choice(verbs)} "
                     f"{rng.choice(objects)} on day {rng.randint(1, 9999)}.")
@@ -179,12 +230,14 @@ def check_basic(client):
 
 def check_reasoning_effort(client):
     results = {}
+    cap = 3000
     for effort in ("none", "low", "high"):
         data = client.chat(messages=[{"role": "user", "content": "How many r letters are in strawberry? Reply with only the digit."}],
-                           max_tokens=3000, reasoning_effort=effort)
+                           max_tokens=cap, reasoning_effort=effort)
         visible_answer(message(data), "3")
-        results[effort] = {"prompt_tokens": data["usage"]["prompt_tokens"],
-                           "completion_tokens": data["usage"]["completion_tokens"]}
+        usage = data["usage"]
+        results[effort] = {"prompt_tokens": token_count(usage, "prompt_tokens", 1),
+                           "completion_tokens": token_count(usage, "completion_tokens", 1, cap)}
     assert results["none"]["prompt_tokens"] != results["high"]["prompt_tokens"], "effort did not reach the template"
     return results
 
@@ -199,27 +252,37 @@ def check_cutoff(client):
     require_finish(streamed["finish_reason"], "length")
     results = {}
     for mode, response in (("chat", data), ("stream", streamed)):
-        tokens = (response.get("usage") or {}).get("completion_tokens")
-        assert tokens == cap, f"{mode} reported {tokens!r} completion tokens at cap {cap}"
+        tokens = token_count(response.get("usage"), "completion_tokens", cap, cap)
         results[mode] = {"finish_reason": "length", "completion_tokens": tokens}
     return results
 
 
 def tool_arguments(function, name, expected):
+    assert isinstance(function, dict), "expected a tool function object"
     assert function.get("name") == name, f"unexpected tool name: {function.get('name')!r}"
-    arguments = json.loads(function["arguments"])
+    raw = function.get("arguments")
+    assert isinstance(raw, str), "expected tool arguments as a JSON string"
+    arguments = parse_json(raw, "tool arguments")
     # Python equality alone treats booleans as integers and 1.0 as 1.
     assert json.dumps(arguments, sort_keys=True) == json.dumps(expected, sort_keys=True), (
         f"expected tool arguments {expected!r}, got {repr(arguments)[:200]}")
     return arguments
 
 
+def tool_identity(call):
+    assert isinstance(call, dict), "expected a tool call object"
+    call_id = call.get("id")
+    assert isinstance(call_id, str) and call_id.strip(), "missing or invalid tool call id"
+    assert call.get("type") == "function", "missing or invalid tool call type"
+    return call_id
+
+
 def weather_call(msg, city, unit):
-    calls = msg.get("tool_calls") or []
-    assert len(calls) == 1, f"expected one weather tool call, got {len(calls)}"
+    calls = msg.get("tool_calls")
+    assert isinstance(calls, list) and len(calls) == 1, "expected one weather tool call"
     call = calls[0]
-    assert call.get("id") and call.get("type") == "function", "missing tool call id or type"
-    return call, tool_arguments(call["function"], "get_weather", {"city": city, "unit": unit})
+    tool_identity(call)
+    return call, tool_arguments(call.get("function"), "get_weather", {"city": city, "unit": unit})
 
 
 def check_tools(client):
@@ -245,54 +308,111 @@ def check_tools(client):
     return {"arguments": arguments, "followup": answer}
 
 
-def check_tool_replay(client):
-    """Stress a cached auto call after changing tool policy on a long prompt."""
-    prompt = ("Review these records.\n" + haystack(4800, 55, "AMS-024-K")
+def replay_sequence(client, seed=55, *, immediate=False, prefix_cache=True, choice="auto", effort="low"):
+    """Keep the original prompt stable and use a private cache namespace per sequence."""
+    prompt = ("Review these records.\n" + haystack(4800, seed, "AMS-024-K")
               + "\nCall get_weather for Oslo with unit c, exactly once.")
+    cap = 4096
     body = dict(messages=[{"role": "user", "content": prompt}], tools=[WEATHER_TOOL],
-                temperature=0, reasoning_effort="low", max_tokens=4096, cache_salt=uuid.uuid4().hex)
+                temperature=0, reasoning_effort=effort, max_tokens=cap, cache_salt=uuid.uuid4().hex)
     named = {"type": "function", "function": {"name": "get_weather"}}
+    middle = [] if immediate else [("required", "required"), ("named", "named")]
     results = {}
-    for label, choice in (("cold", "auto"), ("required", "required"), ("named", named), ("replay", "auto")):
-        data = client.chat(**body, tool_choice=choice)
-        usage = data["usage"]
-        cached = cached_tokens(usage)
-        results[label] = {"prompt_tokens": usage["prompt_tokens"], "cached_tokens": cached,
-                          "completion_tokens": usage["completion_tokens"],
-                          "finish_reason": data["choices"][0]["finish_reason"]}
-        finish = ("tool_calls", "stop") if choice == named else "tool_calls"
+    initial = b""
+    for label, policy in [("cold", choice), *middle, ("replay", choice)]:
+        turn = results[label] = {}
         try:
-            weather_call(message(data, finish), "Oslo", "c")
+            data = client.chat(**body, tool_choice=named if policy == "named" else policy)
+            usage = data["usage"]
+            choice_data = data["choices"][0]
+            status = choice_data["finish_reason"]
+            turn["finish_reason"] = status if status in (
+                "tool_calls", "stop", "length", "content_filter", "function_call", None) else "unknown"
+            # The pinned 4,800-word histories are about 7,900 tokens. A short hit is not a long replay.
+            turn["prompt_tokens"] = token_count(usage, "prompt_tokens", 7000)
+            turn["completion_tokens"] = token_count(usage, "completion_tokens", 1, cap)
+            cached = turn["cached_tokens"] = cached_tokens(usage, required=label in ("cold", "replay") or not prefix_cache)
+            # Keep the byte offset where reasoning diverged, even on a cutoff, without saving text.
+            trace = reasoning(choice_data["message"]).encode()
+            turn["reasoning_bytes"] = len(trace)
             if label == "cold":
-                assert cached == 0, "expected a cold first request"
+                initial = trace
+            elif label == "replay":
+                turn["common_reasoning_bytes"] = next(
+                    (i for i, (a, b) in enumerate(zip(initial, trace)) if a != b),
+                    min(len(initial), len(trace)))
+            finish = ("tool_calls", "stop") if policy == "named" else "tool_calls"
+            require_finish(turn["finish_reason"], finish)
+            try:
+                weather_call(message(data, finish), "Oslo", "c")
+            except AssertionError:
+                raise AssertionError("expected exactly one valid Oslo weather tool call") from None
+            if label == "cold" or not prefix_cache:
+                assert cached == 0, "expected an uncached request"
             if label == "replay":
-                prompt_tokens = usage["prompt_tokens"]
-                assert type(cached) is int and 0 < cached <= prompt_tokens and 10 * cached >= 9 * prompt_tokens, (
-                    "expected a cache hit covering at least 90% of the prompt without exceeding it")
-        except AssertionError as error:
-            raise AssertionError(f"{label}: {error}; {results[label]}") from error
+                assert turn["prompt_tokens"] == results["cold"]["prompt_tokens"], "replay prompt token count changed"
+                if prefix_cache:
+                    require_reuse(cached, turn["prompt_tokens"])
+        except Exception as error:
+            turn["error"] = str(error) if isinstance(error, AssertionError) else type(error).__name__
+            break
     return results
+
+
+def check_tool_replay(client):
+    def verified(seed, immediate):
+        turns = replay_sequence(client, seed, immediate=immediate)
+        for label, turn in turns.items():
+            assert "error" not in turn, f"history {seed} {label}: {turn}"
+        return turns
+
+    # Seed 55 catches a cached cutoff at 2,048 prefill. Seed 56 also caught a cold
+    # cutoff with native MXFP8 on SM120 when the entire first sequence passed.
+    return {**verified(55, False), "second_history": verified(56, True)}
 
 
 def streamed_tool_arguments(result, name, expected):
     require_finish(result["finish_reason"], "tool_calls")
-    calls = {}
+    call_id = None
+    complete = None
+    function = {"name": "", "arguments": ""}
     for choice in result["chunks"]:
-        for delta in choice.get("delta", {}).get("tool_calls") or []:
-            call = calls.setdefault(delta["index"], {"name": "", "arguments": ""})
-            function = delta.get("function") or {}
-            call["name"] += function.get("name") or ""
-            call["arguments"] += function.get("arguments") or ""
-    assert set(calls) == {0}, f"expected one streamed tool call at index 0, got {list(calls)}"
-    return tool_arguments(calls[0], name, expected)
+        calls = choice.get("delta", {}).get("tool_calls")
+        if calls is None or calls == []:
+            continue
+        assert isinstance(calls, list) and len(calls) == 1, "expected one tool call per tool delta"
+        call = calls[0]
+        assert isinstance(call, dict), "expected a tool call object"
+        index = call.get("index")
+        assert type(index) is int and index == 0, f"unexpected streamed tool call index: {index!r}"
+        if call_id is None:
+            call_id = tool_identity(call)
+        else:
+            assert call.get("id") in (None, call_id), "streamed tool call id changed"
+            assert call.get("type") in (None, "function"), "streamed tool call type changed"
+        fragment = call.get("function")
+        if fragment is None:
+            continue
+        assert isinstance(fragment, dict), "expected a tool function object"
+        for key in function:
+            value = fragment.get(key)
+            if value is not None:
+                assert isinstance(value, str), f"invalid streamed tool {key}"
+                function[key] += value
+                # The last non-space fragment completes a validated JSON object.
+                if value.strip():
+                    complete = choice["_received"]
+    assert call_id is not None, "expected one streamed tool call"
+    arguments = tool_arguments(function, name, expected)
+    return {"arguments": arguments, "complete_call_seconds": round(complete - result["started"], 3),
+            "total_seconds": round(result["finished"] - result["started"], 3)}
 
 
 def check_tools_stream(client):
     result = client.stream(messages=[{"role": "user", "content": "Call get_weather for Oslo with unit 'c'."}],
                            tools=[WEATHER_TOOL], max_tokens=2048)
-    arguments = streamed_tool_arguments(result, "get_weather", {"city": "Oslo", "unit": "c"})
     assert result["metrics"], "missing streamed metrics"
-    return {"arguments": arguments}
+    return streamed_tool_arguments(result, "get_weather", {"city": "Oslo", "unit": "c"})
 
 
 def check_tools_nested_stream(client):
@@ -301,10 +421,12 @@ def check_tools_nested_stream(client):
               + json.dumps(expected) + ". Do not answer with text.")
     result = client.stream(messages=[{"role": "user", "content": prompt}], tools=[NESTED_TOOL],
                            temperature=0, max_tokens=2048)
-    arguments = streamed_tool_arguments(result, "record_probe", expected)
+    assert result["first_visible"] is None, "unexpected visible text in nested tool stream"
+    report = streamed_tool_arguments(result, "record_probe", expected)
+    arguments = report["arguments"]
     # Property order is part of this probe, not a general JSON constraint.
     assert list(arguments) == list(expected), f"unexpected tool argument order: {list(arguments)}"
-    return {"arguments": arguments}
+    return report
 
 
 def check_json_schema(client):
@@ -314,31 +436,49 @@ def check_json_schema(client):
     data = client.chat(messages=[{"role": "user", "content": "Encode this sample record as JSON: city Tokyo, country Japan, population_millions 14."}],
                        response_format={"type": "json_schema", "json_schema": {"name": "city", "schema": schema, "strict": True}},
                        max_tokens=2048)
-    parsed = json.loads(message(data)["content"])
+    parsed = parse_json(message(data)["content"], "structured answer")
     expected = {"city": "Tokyo", "country": "Japan", "population_millions": 14}
     assert parsed == expected, f"expected structured answer {expected!r}, got {repr(parsed)[:200]}"
     return {"parsed": parsed}
 
 
-def check_vision(client):
-    content = [{"type": "image_url", "image_url": {"url": quadrant_png()}},
-               {"type": "text", "text": "Name the colors of the top-left, top-right, bottom-left and bottom-right quadrants, in that order. Reply with only lowercase color words separated by a comma and space."}]
-    data = client.chat(messages=[{"role": "user", "content": content}], max_tokens=2048)
+def vision_messages():
+    return [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": quadrant_png()}},
+        {"type": "text", "text": "Name the colors of the top-left, top-right, bottom-left and bottom-right quadrants, in that order. Reply with only lowercase color words separated by a comma and space."},
+    ]}]
+
+
+def check_vision(client, messages=None):
+    data = client.chat(messages=messages or vision_messages(), max_tokens=2048)
     return {"answer": visible_answer(message(data), "red, green, blue, yellow")}
 
 
-def retrieval(client, words, seed, code, max_tokens):
-    prompt = haystack(words, seed, code) + "\n\nWhat is the vault access code mentioned in the records? Reply with the code only."
-    data = client.chat(messages=[{"role": "user", "content": prompt}], max_tokens=max_tokens, reasoning_effort="low")
-    answer = visible_answer(message(data), code)
-    return {"prompt_tokens": data["usage"]["prompt_tokens"], "seconds": round(data["_seconds"], 1),
-            "found": True, "answer": answer[:40]}
+def retrieval_prompt(words, seed, code):
+    return haystack(words, seed, code) + "\n\nWhat is the vault access code mentioned in the records? Reply with the code only."
+
+
+def retrieval_job(client, words, seed, code, max_tokens):
+    prompt = retrieval_prompt(words, seed, code)
+    salt = uuid.uuid4().hex
+
+    def run():
+        data = client.chat(messages=[{"role": "user", "content": prompt}], max_tokens=max_tokens,
+                           reasoning_effort="low", cache_salt=salt)
+        answer = visible_answer(message(data), code)
+        cached = cached_tokens(data["usage"], required=True)
+        assert cached == 0, "expected an uncached retrieval"
+        # The default 250K and 32K probes must exercise those context lengths.
+        minimum = {149000: 250000, 19000: 30000}.get(words, 1)
+        tokens = token_count(data["usage"], "prompt_tokens", minimum)
+        return {"prompt_tokens": tokens, "cached_tokens": cached,
+                "seconds": round(data["_seconds"], 1), "found": True, "answer": answer[:40]}
+
+    return run
 
 
 def check_retrieval(client, words):
-    result = retrieval(client, words, 1, "QX-4471-ZETA", 2048)
-    assert result["found"], result
-    return result
+    return retrieval_job(client, words, 1, "QX-4471-ZETA", 2048)()
 
 
 def check_cache_history_edit(client):
@@ -347,30 +487,39 @@ def check_cache_history_edit(client):
     tail = [{"role": "assistant", "content": "I have read the records."},
             {"role": "user", "content": "What is the vault access code in the records? Reply with only the exact code."}]
     variants = {original: records, edited: records.replace(original, edited, 1)}
+    salt = uuid.uuid4().hex
     results = {}
     for label, code in (("baseline", original), ("repeat", original), ("edit", edited),
                         ("edit_repeat", edited), ("restore", original)):
         history = [{"role": "user", "content": "Read these records for a later question.\n\n" + variants[code]}, *tail]
-        data = client.chat(messages=history, max_tokens=1024, reasoning_effort="low", temperature=0)
+        data = client.chat(messages=history, max_tokens=1024, reasoning_effort="low", temperature=0, cache_salt=salt)
         answer = visible_answer(message(data), code)
         usage = data["usage"]
-        cached = cached_tokens(usage)
-        assert type(cached) is int and 0 <= cached <= usage["prompt_tokens"], (
-            f"{label}: invalid cache hit token count: {cached!r}")
+        tokens = token_count(usage, "prompt_tokens", 2000)
+        cached = cached_tokens(usage, required=True)
         # Editing mid-turn may invalidate all retained local-state checkpoints.
         # Exact replays must still hit, and every answer must match its history.
-        if label in ("repeat", "edit_repeat", "restore"):
-            assert cached > 0, f"{label}: expected a prefix cache hit"
-        results[label] = {"answer": answer, "cached_tokens": cached, "prompt_tokens": usage["prompt_tokens"]}
+        if label == "baseline":
+            assert cached == 0, "expected an uncached history"
+        elif label != "edit":
+            reference = "edit" if label == "edit_repeat" else "baseline"
+            assert tokens == results[reference]["prompt_tokens"], f"{label}: prompt token count changed"
+            require_reuse(cached, tokens)
+        results[label] = {"answer": answer, "cached_tokens": cached, "prompt_tokens": tokens}
     return results
 
 
 def run_parallel(jobs):
     results, errors = {}, {}
+    barrier = threading.Barrier(len(jobs))
 
     def run(name, job):
         try:
-            results[name] = job()
+            barrier.wait(timeout=10)
+            begin = time.monotonic()
+            result = job()
+            results[name] = {**result, "start_seconds": round(begin - started, 6),
+                             "end_seconds": round(time.monotonic() - started, 6)}
         except Exception as error:
             errors[name] = repr(error)
 
@@ -380,88 +529,109 @@ def run_parallel(jobs):
         thread.start()
     for thread in threads:
         thread.join()
-    return results, errors, time.monotonic() - started
+    assert not errors, errors
+    overlap = min(r["end_seconds"] for r in results.values()) - max(r["start_seconds"] for r in results.values())
+    assert len(jobs) == 1 or overlap > 0, "client requests did not overlap"
+    return results, {"wall_seconds": round(time.monotonic() - started, 3),
+                     "client_overlap_seconds": round(max(0, overlap), 6)}
 
 
 class VramSampler:
     def __init__(self, gpu):
-        self.gpu, self.peak, self.running = gpu, None, False
+        self.gpu, self.peak = gpu, None
+        self.samples = self.errors = 0
+        self.stop = threading.Event()
         self.available = gpu is not None and shutil.which("nvidia-smi") is not None
+        if gpu is not None and not self.available:
+            self.errors = 1
 
     def __enter__(self):
         if self.available:
-            self.running = True
-            self.thread = threading.Thread(target=self._loop, daemon=True)
+            self.thread = threading.Thread(target=self._loop)
             self.thread.start()
         return self
 
     def _loop(self):
-        while self.running:
-            output = subprocess.run(["nvidia-smi", "-i", self.gpu, "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-                                    capture_output=True, text=True).stdout.strip()
-            if output.isdigit():
+        while not self.stop.is_set():
+            try:
+                output = subprocess.check_output(
+                    ["nvidia-smi", "-i", self.gpu, "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                    stderr=subprocess.DEVNULL, text=True, timeout=3).strip()
+                if not output.isdigit():
+                    raise ValueError("invalid memory reading")
                 self.peak = max(self.peak or 0, int(output))
-            time.sleep(0.5)
+                self.samples += 1
+            except (subprocess.SubprocessError, OSError, ValueError):
+                self.errors += 1
+            self.stop.wait(0.5)
 
     def __exit__(self, *exc):
-        self.running = False
+        self.stop.set()
+        if self.available:
+            self.thread.join()
 
 
 def check_concurrency(client, words, streams):
-    jobs = {f"stream{i}": (lambda i=i: retrieval(client, words, 10 + i, f"CODE-{i}{7 * i + 3}-K", 1024)) for i in range(streams)}
-    results, errors, wall = run_parallel(jobs)
-    assert not errors and all(r["found"] for r in results.values()), (results, errors)
-    return {"wall_seconds": round(wall, 1), "streams": results}
+    assert type(streams) is int and streams > 0, "expected at least one stream"
+    jobs = {f"stream{i}": retrieval_job(client, words, 10 + i, f"CODE-{i}{7 * i + 3}-K", 1024) for i in range(streams)}
+    results, timing = run_parallel(jobs)
+    return {**timing, "streams": results}
 
 
 def check_overlap(client, long_words, short_words, gpu):
-    jobs = {"long": lambda: retrieval(client, long_words, 2, "LONG-9182-K", 1024),
-            "short": lambda: retrieval(client, short_words, 3, "SHORT-5521-K", 1024),
-            "vision": lambda: check_vision(client)}
+    image = vision_messages()
+    jobs = {"long": retrieval_job(client, long_words, 2, "LONG-9182-K", 1024),
+            "short": retrieval_job(client, short_words, 3, "SHORT-5521-K", 1024),
+            "vision": lambda: check_vision(client, image)}
     with VramSampler(gpu) as sampler:
-        results, errors, wall = run_parallel(jobs)
-    assert not errors, errors
-    assert results["long"]["found"] and results["short"]["found"], results
-    return {"wall_seconds": round(wall, 1), "peak_vram_mib": sampler.peak, **results}
+        results, timing = run_parallel(jobs)
+    return {**timing, "peak_vram_mib": sampler.peak, "vram_samples": sampler.samples,
+            "vram_sample_errors": sampler.errors, **results}
 
 
 def check_speed(client, rounds):
+    assert type(rounds) is int and rounds > 0, "expected at least one speed round"
     prompts = ["Write a long, detailed technical essay about how B-trees handle insertion and deletion.",
                "Implement a complete Python LRU cache class with docstrings, type hints and tests."]
+    cap = 1024
     samples = []
     for _ in range(rounds):
         for prompt in prompts:
-            result = client.stream(messages=[{"role": "user", "content": prompt}], max_tokens=1024, reasoning_effort="low")
+            result = client.stream(messages=[{"role": "user", "content": prompt}], max_tokens=cap, reasoning_effort="low")
             finish = result["finish_reason"]
             assert finish in ("stop", "length"), f"unexpected finish_reason: {finish!r}"
             assert result["first_visible"] is not None, "no visible output"
             usage = result["usage"]
-            assert usage and usage.get("completion_tokens", 0) > 0, "missing completion token usage"
-            tokens = usage["completion_tokens"]
-            spec = (result["metrics"] or {}).get("speculative_decoding") or {}
-            elapsed = result["finished"] - result["first"]
+            tokens = token_count(usage, "completion_tokens", 1, cap)
+            metrics = result["metrics"]
+            spec = (metrics or {}).get("speculative_decoding") or {}
+            elapsed = result["last_generated"] - result["first"]
+            started = result["started"]
             samples.append({"completion_tokens": tokens,
                             "cached_tokens": cached_tokens(usage), "finish_reason": finish,
-                            "first_event_seconds": round(result["first_event"] - result["started"], 3),
-                            "ttft_seconds": round(result["first"] - result["started"], 3),
-                            "first_visible_seconds": round(result["first_visible"] - result["started"], 3),
+                            "first_event_seconds": round(result["first_event"] - started, 3),
+                            "ttft_seconds": round(result["first"] - started, 3),
+                            "first_visible_seconds": round(result["first_visible"] - started, 3),
+                            "generation_seconds": round(elapsed, 3),
+                            "total_seconds": round(result["finished"] - started, 3),
+                            # The client estimate assumes one token in the first chunk.
                             "decode_tokens_per_second": round((tokens - 1) / elapsed, 1) if elapsed > 0 else None,
+                            "server_metrics": metrics,
                             "mean_acceptance_length": spec.get("mean_acceptance_length")})
     return {"samples": samples}
 
 
-CHECKS = ["basic", "reasoning_effort", "cutoff", "tools", "tools_stream", "tools_nested_stream", "json_schema", "vision",
-          "retrieval", "cache_history_edit", "concurrency", "overlap", "speed"]
+CHECKS = ["basic", "reasoning_effort", "cutoff", "tools", "tool_replay", "tools_stream", "tools_nested_stream",
+          "json_schema", "vision", "retrieval", "cache_history_edit", "concurrency", "overlap", "speed"]
 
 
 def main():
     if not __debug__:
         sys.exit("smoke.py requires assertions; run Python without -O or PYTHONOPTIMIZE.")
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://127.0.0.1:8031/v1")
     parser.add_argument("--model", default="inkling-2-mini")
-    parser.add_argument("--checks", nargs="+", choices=CHECKS + ["tool_replay"], default=CHECKS,
-                        help="Select checks; tool_replay is an opt-in long-history stress test")
+    parser.add_argument("--checks", nargs="+", choices=CHECKS, default=CHECKS, help="Select checks (default: all)")
     parser.add_argument("--retrieval-words", type=int, default=149000,
                         help="about 250K tokens with the Inkling tokenizer")
     parser.add_argument("--concurrent-words", type=int, default=19000, help="about 32K tokens per stream")
@@ -471,6 +641,11 @@ def main():
     parser.add_argument("--timeout", type=float, default=900)
     parser.add_argument("--output", help="write a JSON report")
     args = parser.parse_args()
+    for option in ("retrieval_words", "concurrent_words", "streams", "speed_rounds"):
+        if getattr(args, option) <= 0:
+            parser.error(f"--{option.replace('_', '-')} must be a positive integer")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("--timeout must be positive and finite")
 
     client = Client(args.base_url, args.model, args.timeout)
     runners = {
