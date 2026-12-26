@@ -89,6 +89,7 @@ if sys.argv[1] == 'run':
 with (root / 'docker-calls').open('a') as calls:
     print(*sys.argv[1:], file=calls)
 if sys.argv[1] == 'image':
+    print("sha256:" + "e" * 64)
     sys.exit(0)
 if sys.argv[1] == 'ps':
     print('c' * 64, f"inkling-2-mini-{os.environ['PORT']}-2147483647", '2147483647')
