@@ -1,4 +1,6 @@
 server-*.log
+server-*.log.previous
 server-*.pid
+validation/*/agreement.json
 __pycache__/
 *.pyc

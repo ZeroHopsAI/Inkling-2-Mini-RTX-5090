@@ -1,13 +1,13 @@
 # Replace /path/to and GPU-UUID-HERE (see nvidia-smi -L). When merging,
 # append the ID to your existing exclusive group instead of replacing its members.
-# Docker's --rm removes the container after cmdStop; serve.sh also removes
-# containers left behind by a killed client on the next start.
+# The stop helper verifies foreground labels and stops by immutable container ID.
+# Docker removes the container on exit.
 healthCheckTimeout: 900
 models:
   inkling-2-mini:
     name: Inkling 2 Mini NVFP4/MXFP8 + DSpark-7
-    cmd: env GPU_UUID=GPU-UUID-HERE PORT=${PORT} /path/to/Inkling-2-Mini-RTX-5090/serve.sh
-    cmdStop: docker stop -t 30 inkling-2-mini-${PORT}-${PID}
+    cmd: env GPU_UUID=GPU-UUID-HERE PORT=${PORT} INKLING_RUNTIME=v3 /path/to/Inkling-2-Mini-RTX-5090/serve.sh
+    cmdStop: python3 /path/to/Inkling-2-Mini-RTX-5090/lifecycle.py stop-foreground ${PORT} ${PID}
     proxy: http://127.0.0.1:${PORT}
     checkEndpoint: /health
     unloadTimeout: 45

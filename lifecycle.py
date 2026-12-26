@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Linux background launcher; the foreground serve.sh remains directly runnable."""
 
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 import fcntl
+from ipaddress import ip_address
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ import uuid
 
 
 INSTANCE_ENV = "INKLING_LIFECYCLE_ID"
+DOCKER_TIMEOUT = 10
 
 
 @dataclass(frozen=True)
@@ -44,15 +46,14 @@ def exited(pidfd, timeout_ms=0):
 
 
 @contextmanager
-def verified_pidfd(instance, *, allow_unreadable=False):
+def verified_pidfd(instance, *, allow_unreadable=False, settings=None):
     """Pin the kernel process reference *before* validating its identity."""
-    fd = None
-    if instance is not None:
-        try:
-            fd = os.pidfd_open(instance.pid)
-        except ProcessLookupError:
-            pass
-    if fd is None:
+    if instance is None:
+        yield None
+        return
+    try:
+        fd = os.pidfd_open(instance.pid)
+    except ProcessLookupError:
         yield None
         return
     try:
@@ -63,6 +64,9 @@ def verified_pidfd(instance, *, allow_unreadable=False):
             env = Path(f"/proc/{instance.pid}/environ").read_bytes().split(b"\0")
             matches = (f"{INSTANCE_ENV}={instance.token}".encode() in env
                        and os.getsid(instance.pid) == instance.pid and not exited(fd))
+            if matches and settings and f"INKLING_LAUNCH_SETTINGS={settings}".encode() not in env:
+                raise RuntimeError("The running instance has different or unknown settings. "
+                                   "Stop it before changing the launch configuration.")
         except (FileNotFoundError, ProcessLookupError):
             matches = False
         except PermissionError:
@@ -108,9 +112,16 @@ class Lifecycle:
                 Path(pending.name).unlink(missing_ok=True)
 
     @staticmethod
+    def docker(*args, grace=0):
+        try:
+            return subprocess.run(["docker", *args], capture_output=True, text=True,
+                                  timeout=DOCKER_TIMEOUT + grace)
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(f"docker {args[0]} {args[-1]} timed out") from error
+
+    @staticmethod
     def inspect(target):
-        result = subprocess.run(["docker", "inspect", "--type", "container", target],
-                                capture_output=True, text=True)
+        result = Lifecycle.docker("inspect", "--type", "container", target)
         if result.returncode:
             if result.returncode == 1 and result.stderr.strip() in (
                 f"Error: No such object: {target}",
@@ -127,18 +138,18 @@ class Lifecycle:
             raise RuntimeError(f"Invalid docker inspect response for {target}: {error}") from error
         return data
 
-    def container(self, instance):
-        name = f"inkling-2-mini-{self.port}-{instance.pid}"
+    def container(self, pid, token):
+        name = f"inkling-2-mini-{self.port}-{pid}"
         data = self.inspect(name)
-        if data is None or data["Name"] != f"/{name}":
+        if data is None:
             return None
         try:
-            labels = data["Config"]["Labels"]
-            if labels is None:
-                return None
-            if (labels.get("inkling.port") != self.port
-                    or labels.get("inkling.client-pid") != str(instance.pid)
-                    or labels.get("inkling.lifecycle-id") != instance.token):
+            labels = data["Config"]["Labels"] or {}
+            if (data["Name"] != f"/{name}" or labels.get("inkling.port") != self.port
+                    or labels.get("inkling.client-pid") != str(pid)
+                    or labels.get("inkling.lifecycle-id") != token):
+                if token is None:
+                    raise RuntimeError(f"Refusing to stop unrelated container {name}")
                 return None
             if not isinstance(data["State"]["Running"], bool):
                 raise ValueError("invalid running state")
@@ -148,7 +159,7 @@ class Lifecycle:
 
     def cleanup(self, instance, fd):
         timeout = os.environ.get("STOP_TIMEOUT", "30")
-        container = self.container(instance)
+        container = self.container(instance.pid, instance.token)
         if container is not None and container["State"]["Running"]:
             self.docker_mutate("stop", "-t", timeout, container["Id"])
         if fd is not None:
@@ -161,13 +172,21 @@ class Lifecycle:
                     if not exited(fd, 2000):
                         raise RuntimeError(f"Client {instance.pid} did not exit")
             # The daemon may create a container while the verified client is exiting.
-            late = self.container(instance)
+            late = self.container(instance.pid, instance.token)
             if late is not None and (container is None or late["Id"] != container["Id"]):
                 if late["State"]["Running"]:
                     self.docker_mutate("stop", "-t", timeout, late["Id"])
                 self.docker_mutate("rm", "-f", late["Id"])
         if container is not None:
             self.docker_mutate("rm", "-f", container["Id"])
+
+    def stop_foreground(self, pid):
+        if not re.fullmatch(r"[1-9][0-9]{0,9}", pid) or int(pid) > 2**31 - 1:
+            raise ValueError(f"Invalid client PID: {pid}")
+        container = self.container(pid, None)
+        if container is not None and container["State"]["Running"]:
+            self.docker_mutate("stop", "-t", "30", container["Id"])
+        return 0
 
     def stop(self, expected=None):
         with self.locked():
@@ -185,7 +204,8 @@ class Lifecycle:
 
     @staticmethod
     def docker_mutate(*args):
-        result = subprocess.run(["docker", *args], capture_output=True, text=True)
+        grace = max(0, int(args[2])) if args[0] == "stop" else 0
+        result = Lifecycle.docker(*args, grace=grace)
         if result.returncode:
             message = f"docker {args[0]} {args[-1]} failed: {result.stderr.strip() or result.returncode}"
             # --rm can win the race with either stop or rm. Confirm by immutable ID.
@@ -196,83 +216,164 @@ class Lifecycle:
                 raise RuntimeError(f"{message}; {error}") from error
             raise RuntimeError(message)
 
+    def launch(self, previous_record):
+        token = uuid.uuid4().hex
+        launched_us = time.time_ns() // 1000
+        with suppress(FileNotFoundError):
+            self.log.replace(self.log.with_suffix(".log.previous"))
+        with self.log.open("w") as log:
+            process = subprocess.Popen([self.directory / "serve.sh"], stdin=subprocess.DEVNULL,
+                                       stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                                       env={**os.environ, INSTANCE_ENV: token})
+        instance = Instance(process.pid, token, launched_us)
+        try:
+            self.publish(instance)
+        except (Exception, KeyboardInterrupt) as publish_error:
+            try:
+                # The record may not exist. Reap the child we own before checking Docker.
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=2)
+                self.cleanup(instance, None)
+                if self.current() == instance:
+                    self.record.unlink(missing_ok=True)
+            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired, KeyboardInterrupt) as cleanup_error:
+                message = f"{publish_error}; rollback for client {instance.pid} failed: {cleanup_error}"
+                try:
+                    if self.read_record() == previous_record:
+                        self.publish(instance)
+                except (OSError, KeyboardInterrupt) as recovery_error:
+                    message += f"; could not write recovery record: {recovery_error}"
+                raise RuntimeError(message) from cleanup_error
+            raise
+        return instance, process
+
+    def running_on(self, instance, bind):
+        container = self.container(instance.pid, instance.token)
+        if container is None or not container["State"]["Running"]:
+            return None
+        try:
+            bindings = container["NetworkSettings"]["Ports"]["8000/tcp"] or ()
+            for binding in bindings:
+                if binding["HostIp"] == str(bind) and binding["HostPort"] == self.port:
+                    return container["Id"]
+        except (KeyError, TypeError):
+            pass
+        return None
+
+    @staticmethod
+    def probe(url):
+        try:
+            result = subprocess.run(["curl", "-q", "-sf", "--noproxy", "*", "--max-time", "2",
+                                     "--write-out", "\n%{http_code}", url],
+                                    stdout=subprocess.PIPE, timeout=3)
+        except subprocess.TimeoutExpired:
+            return None
+        body, _, status = result.stdout.rpartition(b"\n")
+        if result.returncode == 0 and re.fullmatch(rb"2[0-9]{2}", status):
+            return body
+        return None
+
+    def model_ready(self, url, model):
+        if self.probe(f"{url}/health") is None:
+            return False
+        listing = self.probe(f"{url}/v1/models")
+        if listing is None:
+            return False
+        try:
+            models = json.loads(listing)["data"]
+        except (ValueError, KeyError, TypeError):
+            return False
+        return isinstance(models, list) and any(
+            isinstance(entry, dict) and entry.get("id") == model for entry in models
+        )
+
+    def wait_for_ready(self, instance, model, bind, polls, *, process=None, fd=None):
+        host = bind
+        if bind.is_unspecified:
+            host = ip_address("127.0.0.1" if bind.version == 4 else "::1")
+        authority = f"[{host}]" if host.version == 6 else str(host)
+        url = f"http://{authority}:{self.port}"
+
+        def client_exited():
+            return process.poll() is not None if process is not None else exited(fd)
+
+        for poll in range(polls):
+            if self.current() != instance:
+                failure = "Startup interrupted"
+                break
+            if client_exited():
+                failure = "Server exited before becoming ready"
+                with self.locked():
+                    if self.current() == instance:
+                        subprocess.run(["tail", "-n", "80", self.log], stdout=sys.stderr)
+                break
+            container_id = self.running_on(instance, bind)
+            if (container_id is not None and self.model_ready(url, model)
+                    and self.running_on(instance, bind) == container_id):
+                with self.locked():
+                    if self.current() == instance and not client_exited():
+                        print(f"[inkling] {model} ready on port {self.port} (pid {instance.pid}); log: {self.log}")
+                        return 0
+                failure = "Startup interrupted"
+                break
+            if poll + 1 < polls:
+                time.sleep(1)
+        else:
+            failure = f"Startup timed out waiting for {model!r} at {url} (bind address {bind})"
+        print(f"[inkling] {failure}; inspect {self.log}", file=sys.stderr)
+        return 1
+
     def start(self, model):
         polls = int(os.environ.get("STARTUP_POLLS", "900"))
-        with self.locked():
-            previous = self.current()
-            with verified_pidfd(previous) as fd:
-                if fd is not None:
-                    print(f"[inkling] Already running or starting on port {self.port}")
-                    return 0
-            if previous is not None:
-                self.cleanup(previous, None)
-            token = uuid.uuid4().hex
-            launched_us = time.time_ns() // 1000
-            with self.log.open("w") as log:
-                process = subprocess.Popen([self.directory / "serve.sh"], stdin=subprocess.DEVNULL,
-                                           stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                                           env={**os.environ, INSTANCE_ENV: token})
-            instance = Instance(process.pid, token, launched_us)
-            try:
-                self.publish(instance)
-            except (Exception, KeyboardInterrupt) as publish_error:
-                try:
-                    # The record may not exist. Reap the child we own before checking Docker.
-                    process.terminate()
-                    try:
-                        process.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait(timeout=2)
-                    self.cleanup(instance, None)
-                    if self.current() == instance:
-                        self.record.unlink(missing_ok=True)
-                except (OSError, RuntimeError, subprocess.TimeoutExpired) as cleanup_error:
-                    raise RuntimeError(f"{publish_error}; rollback for client {instance.pid} failed: "
-                                       f"{cleanup_error}") from cleanup_error
-                raise
-
-        ready = False
+        if polls < 1:
+            raise ValueError("STARTUP_POLLS must be positive")
+        address = os.environ.get("BIND_ADDRESS") or "127.0.0.1"
+        bind = ip_address(address[1:-1] if address.startswith("[") and address.endswith("]") else address)
+        instance = process = None
+        status = 1
         try:
-            for _ in range(polls):
-                if process.poll() is not None:
-                    failure = "Server exited before becoming ready"
-                    with self.locked():
-                        if self.current() == instance:
-                            subprocess.run(["tail", "-n", "80", self.log], stdout=sys.stderr)
-                    break
-                container = self.container(instance)
-                if container and container["State"]["Running"] and all(
-                    subprocess.run(["curl", "-sf", "--max-time", "2", f"http://127.0.0.1:{self.port}{path}"],
-                                   stdout=subprocess.DEVNULL).returncode == 0
-                    for path in ("/health", "/v1/models")
-                ):
-                    with self.locked():
-                        if self.current() == instance and process.poll() is None:
-                            ready = True
-                            print(f"[inkling] {model} ready on port {self.port} (pid {instance.pid}); log: {self.log}")
-                            return 0
-                    failure = "Startup interrupted"
-                    break
-                time.sleep(1)
-            else:
-                failure = "Startup timed out"
-            print(f"[inkling] {failure}; inspect {self.log}", file=sys.stderr)
-            return 1
+            with ExitStack() as stack:
+                with self.locked():
+                    record = self.read_record()
+                    instance = Instance.parse(record)
+                    fd = stack.enter_context(verified_pidfd(instance, settings=os.getenv("INKLING_LAUNCH_SETTINGS")))
+                    if fd is None:
+                        if instance is not None:
+                            self.cleanup(instance, None)
+                        instance, process = self.launch(record)
+                if fd is not None:
+                    return self.wait_for_ready(instance, model, bind, polls, fd=fd)
+
+            status = self.wait_for_ready(instance, model, bind, polls, process=process)
+            return status
         finally:
-            if not ready:
+            if process is not None and instance is not None and status != 0:
                 self.stop(expected=instance)
                 process.poll()
 
 
 def main():
-    action, directory, port, *args = sys.argv[1:]
     try:
+        action, *args = sys.argv[1:]
+        if action == "stop-foreground":
+            directory = Path(__file__).parent
+            port, *args = args
+        elif action in ("start", "stop"):
+            directory, port, *args = args
+        else:
+            raise ValueError(f"Unknown action: {action}")
         if not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535:
             raise ValueError(f"Invalid port: {port}")
+        lifecycle = Lifecycle(Path(directory), port)
+        if action == "stop-foreground":
+            pid, = args
+            return lifecycle.stop_foreground(pid)
         if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
             raise RuntimeError("The background launcher requires Linux pidfd support and Python 3.9+")
-        lifecycle = Lifecycle(Path(directory), port)
         return lifecycle.start(*args) if action == "start" else lifecycle.stop()
     except (OSError, ValueError, RuntimeError) as error:
         print(f"[inkling] {error}", file=sys.stderr)
