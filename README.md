@@ -168,18 +168,9 @@ python3 scripts/smoke.py --gpu "$GPU_UUID" --output "$HOME/inkling-report.json"
 See the [validation guide](docs/validation.md) for check definitions,
 `diagnose.py` probes and background launcher lifecycle details.
 
-## Files and license
-
-| Path | Purpose |
-| --- | --- |
-| [CHANGELOG.md](CHANGELOG.md) | Release history and historical benchmarks |
-| [EXPERIMENTS.md](EXPERIMENTS.md), [IMPROVEMENTS.md](IMPROVEMENTS.md) | Experiment log and follow-up work |
-| [docs/validation.md](docs/validation.md), [validation/](validation/) | Validation guide and dated results |
-| [config.sh](config.sh), [install.sh](install.sh) | Runtime pins and verified installation |
-| [serve.sh](serve.sh), [start.sh](start.sh), [stop.sh](stop.sh), [lifecycle.py](lifecycle.py) | Foreground and background launcher |
-| [scripts/](scripts/) | Checkpoint downloader, short-answer client, smoke suite and diagnostics |
-| [image/](image/) | Dockerfile and runtime patches |
+## License
 
 This repository's scripts and patches are [MIT licensed](LICENSE).
 `install.sh` downloads the model from Thinking Machines and the vLLM serving
-stack. Both are licensed under Apache 2.0.
+stack, both under Apache 2.0. See [CREDITS.md](CREDITS.md) for upstream
+projects and attributions.
