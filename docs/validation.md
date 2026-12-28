@@ -38,13 +38,11 @@ call or invalid payload fails the check. The pinned Rust frontend can report
 `finish_reason: "stop"` for a forced named call.
 
 At 2,048 prefill tokens, the original 7,879-token history passed cold and
-failed [all five cached replays](../validation/2026-12-22/README.md#long-history-tool-replay).
-The [expanded replay test](../validation/2026-12-26/README.md#prefill-and-tool-replay)
-passed 9/11 sequences at 1,024 and 5/11 at 2,048. Disabling prefix caching
-or DSpark at 2,048 cleared only some failures. At 1,024, automatic selection
-with `reasoning_effort: "none"` passed all ten new single-tool histories
-cold and on repeat, compared with six at low effort.
-[Tool choice results](../validation/2026-12-26/README.md#tool-choice-and-effort)
+failed all five cached replays. The expanded replay test passed 9/11 sequences
+at 1,024 and 5/11 at 2,048. Disabling prefix caching or DSpark at 2,048
+cleared only some failures. At 1,024, automatic selection with
+`reasoning_effort: "none"` passed all ten new single-tool histories cold and
+on repeat, compared with six at low effort.
 
 ## Diagnostic probes
 
@@ -73,7 +71,7 @@ python3 scripts/diagnose.py prefill --output "$HOME/inkling-prefill.json"
 - **`effort`** pairs low and high effort on five short exact-answer tasks.
   Low effort produced visible text earlier in all 15 pairs across three
   launches, with every answer correct at both effort levels. The sample
-  covers short answers. [Results](../validation/2026-12-26/README.md#short-answers)
+  covers short answers.
 - **`shapes`** calibrates the template, then sends the same 20 prompt sizes
   twice with one generated token and fresh salts. Use a fresh cache volume
   to measure first-use compilation. Compare summed client time and the
@@ -151,6 +149,6 @@ stops by immutable container ID. Set `DSPARK_TOKENS=0` on the next launch to
 disable speculation. New request shapes can trigger compilation after
 `/health` is ready.
 
-See the dated [v3](../validation/2026-12-26/README.md),
-[v2](../validation/2026-12-22/README.md) and
-[v1](../validation/2026-11-21/README.md) reports for measured results.
+See [GitHub Releases](https://github.com/ZeroHopsAI/Inkling-2-Mini-RTX-5090/releases)
+for release benchmark results and [GitHub Issues](https://github.com/ZeroHopsAI/Inkling-2-Mini-RTX-5090/issues)
+for experiment logs.

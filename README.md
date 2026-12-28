@@ -13,7 +13,7 @@ with four scheduler slots sharing one KV cache. The checkpoint supports
 **v3 is the default.** The grouped expert planner cut the cold-cache 20-size
 sweep from **64.85 s to 19.42 s**. Repeat sweeps took about 1.4 s on both
 builds, and v3 passed all 14 release checks.
-See the [v3 results](validation/2026-12-26/README.md), [upgrade steps](#upgrading), and [changelog](CHANGELOG.md).
+See the [v3 release](https://github.com/ZeroHopsAI/Inkling-2-Mini-RTX-5090/releases/tag/v3), [upgrade steps](#upgrading), and [all releases](https://github.com/ZeroHopsAI/Inkling-2-Mini-RTX-5090/releases).
 
 ## Overview
 
@@ -85,8 +85,7 @@ v3. To roll back, stop the server and set `INKLING_RUNTIME=v2` or
   budget for agents. Consider `reasoning_effort: "none"` for simple single-tool
   requests with automatic selection. Validate the finish reason, function,
   arguments and permissions before execution. Discard incomplete calls.
-  [Prefill and tool replay](validation/2026-12-26/README.md#prefill-and-tool-replay) ·
-  [Tool choice and effort](validation/2026-12-26/README.md#tool-choice-and-effort)
+  See [tool-replay diagnostics](docs/validation.md#diagnostic-probes).
 - **Vision.** Pass base64 data URLs in `image_url` content parts. Video and
   audio inputs are unsupported.
 - **Metrics.** The `metrics` object includes time to first token, mean
@@ -136,8 +135,9 @@ from **64.85 s to 19.42 s**, with first-token waits over 1 s falling from
 codes, including at 251,720 input tokens, and two additional tool histories
 failed outside the release suite.
 
-See the [full v3 results](validation/2026-12-26/README.md) and
-[v2 and v1 benchmark history](CHANGELOG.md).
+See the [v3 release](https://github.com/ZeroHopsAI/Inkling-2-Mini-RTX-5090/releases/tag/v3)
+for full benchmark details and [GitHub Releases](https://github.com/ZeroHopsAI/Inkling-2-Mini-RTX-5090/releases)
+for earlier v2 and v1 history.
 
 ## How it fits in 32 GB
 
@@ -152,7 +152,8 @@ draft KV on one card. The four slots draw from the same pool.
   compiled kernels across expert workloads. Chosen tokens and top-five log
   probabilities agreed exactly with v2 at 2,400 sampled positions.
 
-See [experiments](EXPERIMENTS.md) and [improvements](IMPROVEMENTS.md).
+Experiment logs and follow-up ideas are tracked in
+[GitHub Issues](https://github.com/ZeroHopsAI/Inkling-2-Mini-RTX-5090/issues).
 
 ## Validation
 
