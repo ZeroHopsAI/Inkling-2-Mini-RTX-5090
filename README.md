@@ -171,7 +171,6 @@ See the [validation guide](docs/validation.md) for check definitions,
 
 ## License
 
-This repository's scripts and patches are [MIT licensed](LICENSE).
-`install.sh` downloads the model from Thinking Machines and the vLLM serving
-stack, both under Apache 2.0. See [CREDITS.md](CREDITS.md) for upstream
-projects and attributions.
+The recipe uses the [Apache License 2.0](LICENSE).
+Thinking Machines' Inkling weights and vLLM also use Apache 2.0.
+See [CREDITS.md](CREDITS.md) for upstream projects and attributions.
