@@ -15,7 +15,7 @@ sweep from **64.85 s to 19.42 s**. Repeat sweeps took about 1.4 s on both
 builds, and v3 passed all 14 release checks.
 See the [v3 results](validation/2026-12-26/README.md), [upgrade steps](#upgrading), and [changelog](CHANGELOG.md).
 
-## At a glance
+## Overview
 
 | | Default (`v3`) |
 | --- | --- |
